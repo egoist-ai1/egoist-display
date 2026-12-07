@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 display-core = { path = "../display-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dependencies.windows]
 workspace = true

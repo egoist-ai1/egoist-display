@@ -31,6 +31,8 @@ pub const TEXT_MUTED: D2D1_COLOR_F = rgba(246, 247, 249, 0.54);
 
 pub const LIME: D2D1_COLOR_F = rgb(184, 255, 44);
 pub const LIME_SOFT: D2D1_COLOR_F = rgba(184, 255, 44, 0.18);
+pub const AMBER: D2D1_COLOR_F = rgb(255, 196, 98);
+pub const AMBER_SOFT: D2D1_COLOR_F = rgba(255, 196, 98, 0.19);
 pub const RED: D2D1_COLOR_F = rgb(255, 98, 86);
 
 /// Цвет тонкой стеклянной DWM-рамки окна Win11 в формате `0x00BBGGRR` (`#4A4D52`).

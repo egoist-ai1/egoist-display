@@ -1,6 +1,6 @@
 //! Конфигурация приложения Egoist Display и безопасная JSON-сериализация.
 
-use crate::schedule::{EyeCareConfig, ScheduleConfig};
+use crate::schedule::{EyeCareConfig, ScheduleConfig, EYE_CARE_MAX_PCT};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -52,7 +52,7 @@ impl AppConfig {
         };
         let mut cfg = serde_json::from_str::<Self>(&raw).unwrap_or_default();
         cfg.wheel_step = cfg.wheel_step.clamp(1, 25);
-        cfg.eye_care.strength_pct = cfg.eye_care.strength_pct.clamp(5, 40);
+        cfg.eye_care.strength_pct = cfg.eye_care.strength_pct.clamp(1, EYE_CARE_MAX_PCT);
         cfg
     }
 

@@ -28,6 +28,11 @@ pub fn log_path() -> PathBuf {
     app_data_dir().join("app.log")
 }
 
+/// Возвращает путь к резервной копии исходных гамма-кривых мониторов.
+pub fn gamma_backup_path() -> PathBuf {
+    app_data_dir().join("gamma-backup.json")
+}
+
 /// Пишет строку с отметкой времени в `%LOCALAPPDATA%\EgoistDisplay\app.log`.
 pub fn log_line(msg: &str) {
     let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));

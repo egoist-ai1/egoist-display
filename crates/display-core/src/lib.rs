@@ -10,7 +10,8 @@ pub use model::{
     parse_hardware_key_from_device_path, slider_x_to_percent, ConnectionKind, MonitorSnapshot,
 };
 pub use schedule::{
-    apply_schedule_offset, build_eye_care_ramp, compute_night_factor, compute_schedule_offset,
-    derive_base_brightness, effective_eye_care_factor, schedule_phase_label_ru, EyeCareConfig,
-    ScheduleConfig,
+    apply_schedule_offset, build_eye_care_ramp, compose_eye_care_ramp, compute_night_factor,
+    compute_schedule_offset, derive_base_brightness, effective_eye_care_factor,
+    effective_eye_care_pct, schedule_phase_label_ru, slider_x_to_range, EyeCareConfig,
+    ScheduleConfig, EYE_CARE_MAX_PCT,
 };

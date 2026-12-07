@@ -9,8 +9,9 @@ use crate::ui::tooltip::TooltipWindow;
 use crate::ui::tray::{build_app_icon, TrayController};
 use crate::ui::trim_working_set;
 use display_core::{
-    apply_delta, apply_schedule_offset, compute_schedule_offset, derive_base_brightness,
-    effective_eye_care_factor, AppConfig, DisplayMode, MonitorSnapshot, RectI,
+    apply_delta, apply_schedule_offset, compute_night_factor, compute_schedule_offset,
+    derive_base_brightness, effective_eye_care_factor, AppConfig, DisplayMode, MonitorSnapshot,
+    RectI, EYE_CARE_MAX_PCT,
 };
 use display_win::autostart;
 use display_win::logging::{config_path, log_line};
@@ -569,18 +570,50 @@ impl AppState {
                                 }
                             }
                         }
+                        self.config.eye_care.enabled = true;
+                        self.config.eye_care.only_at_night = true;
+                    } else if self.config.eye_care.only_at_night {
+                        self.config.eye_care.enabled = false;
+                        self.config.eye_care.only_at_night = false;
                     }
                     self.apply_eye_care_now();
                     save_needed = true;
                 }
                 FlyoutAction::ToggleEyeCare => {
-                    self.config.eye_care.enabled = !self.config.eye_care.enabled;
+                    if !self.config.eye_care.enabled {
+                        let min = local_minute_of_day();
+                        self.config.eye_care.enabled = true;
+                        self.config.eye_care.only_at_night = self.config.schedule.enabled
+                            && compute_night_factor(&self.config.schedule, min) >= 0.99;
+                    } else {
+                        self.config.eye_care.enabled = false;
+                        self.config.eye_care.only_at_night = false;
+                    }
                     self.apply_eye_care_now();
                     save_needed = true;
                 }
+                FlyoutAction::SetEyeCareStrength(pct) => {
+                    let clamped = pct.min(EYE_CARE_MAX_PCT);
+                    let prev = self.config.eye_care.clone();
+                    if clamped == 0 {
+                        self.config.eye_care.enabled = false;
+                        self.config.eye_care.only_at_night = false;
+                    } else {
+                        let min = local_minute_of_day();
+                        self.config.eye_care.strength_pct = clamped;
+                        self.config.eye_care.enabled = true;
+                        self.config.eye_care.only_at_night = self.config.schedule.enabled
+                            && prev.only_at_night
+                            && compute_night_factor(&self.config.schedule, min) >= 0.99;
+                    }
+                    if self.config.eye_care != prev {
+                        self.apply_eye_care_now();
+                        save_needed = true;
+                    }
+                }
                 FlyoutAction::AdjustEyeCareStrength(delta) => {
                     let next = (i16::from(self.config.eye_care.strength_pct) + i16::from(delta))
-                        .clamp(5, 40) as u8;
+                        .clamp(1, i16::from(EYE_CARE_MAX_PCT)) as u8;
                     if next != self.config.eye_care.strength_pct {
                         self.config.eye_care.strength_pct = next;
                         if self.config.eye_care.enabled {

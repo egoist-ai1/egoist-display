@@ -204,3 +204,36 @@ pub fn draw_refresh(ctx: &D2DContext, surface: &Surface, rect: D2D_RECT_F, color
     surface.draw_line(pt(10.3, 6.4, ox, oy, s), pt(13.4, 6.5, ox, oy, s), color, stroke);
     surface.draw_line(pt(13.3, 3.3, ox, oy, s), pt(13.4, 6.5, ox, oy, s), color, stroke);
 }
+
+/// Иконка тёплого тона / защиты глаз (полумесяц).
+pub fn draw_warmth(ctx: &D2DContext, surface: &Surface, rect: D2D_RECT_F, color: D2D1_COLOR_F) {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    let side = w.min(h);
+    let ox = rect.left + (w - side) * 0.5;
+    let oy = rect.top + (h - side) * 0.5;
+    let s = side / 16.0;
+    let stroke = (1.3 * s).max(1.05);
+
+    draw_path(ctx, surface, color, stroke, false, |sink| unsafe {
+        sink.BeginFigure(pt(9.6, 2.2, ox, oy, s), D2D1_FIGURE_BEGIN_HOLLOW);
+        // Внешняя дуга (против часовой, левая сторона полумесяца)
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: pt(4.6, 2.4, ox, oy, s),
+            point2: pt(1.8, 6.2, ox, oy, s),
+            point3: pt(3.2, 10.6, ox, oy, s),
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: pt(4.5, 14.3, ox, oy, s),
+            point2: pt(10.1, 14.9, ox, oy, s),
+            point3: pt(13.3, 11.4, ox, oy, s),
+        });
+        // Внутренняя дуга (обратно к вершине)
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: pt(9.0, 12.1, ox, oy, s),
+            point2: pt(6.5, 6.8, ox, oy, s),
+            point3: pt(9.6, 2.2, ox, oy, s),
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    });
+}
