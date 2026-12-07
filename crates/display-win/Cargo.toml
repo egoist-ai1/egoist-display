@@ -1,0 +1,19 @@
+[package]
+name = "display-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+display-core = { path = "../display-core" }
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+]

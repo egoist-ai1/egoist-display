@@ -1,0 +1,102 @@
+//! Конфигурация приложения Egoist Display и безопасная JSON-сериализация.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+/// Режим размещения в системной панели Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DisplayMode {
+    /// Встроенный компактный виджет слева от Egoist Battery / системного трея.
+    #[default]
+    TaskbarWidget,
+    /// Только значок в системном трее.
+    TrayOnly,
+}
+
+/// Сохраняемые настройки пользователя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub display_mode: DisplayMode,
+    pub linked: bool,
+    pub wheel_step: u8,
+    pub hidden_keys: BTreeSet<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            display_mode: DisplayMode::TaskbarWidget,
+            linked: false,
+            wheel_step: 5,
+            hidden_keys: BTreeSet::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Загружает настройки из JSON; при отсутствии или повреждении возвращает значения по умолчанию.
+    pub fn load_or_default(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut cfg = serde_json::from_str::<Self>(&raw).unwrap_or_default();
+        cfg.wheel_step = cfg.wheel_step.clamp(1, 25);
+        cfg
+    }
+
+    /// Атомарно сохраняет настройки в JSON.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Переключает видимость монитора в виджете панели задач.
+    pub fn toggle_hidden(&mut self, key: &str) -> bool {
+        if self.hidden_keys.contains(key) {
+            self.hidden_keys.remove(key);
+            false
+        } else {
+            self.hidden_keys.insert(key.to_string());
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_broken_json_fallback() {
+        let dir = std::env::temp_dir().join("egoist_display_cfg_test");
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = AppConfig {
+            display_mode: DisplayMode::TrayOnly,
+            linked: true,
+            wheel_step: 10,
+            hidden_keys: BTreeSet::new(),
+        };
+        assert!(cfg.toggle_hidden("XMI27B1:UID4355"));
+        cfg.save(&cfg_path).expect("сохранение должно пройти");
+
+        let loaded = AppConfig::load_or_default(&cfg_path);
+        assert_eq!(loaded, cfg);
+
+        fs::write(&cfg_path, "{broken").unwrap();
+        assert_eq!(AppConfig::load_or_default(&cfg_path), AppConfig::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
