@@ -1,4 +1,4 @@
-//! Единая графитовая палитра Egoist (синхронна с Egoist Battery).
+//! Единая полупрозрачная серая палитра Egoist (iOS-стекло / Windows 11 Acrylic).
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
@@ -15,23 +15,26 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     rgba(r, g, b, 1.0)
 }
 
-pub const BG_SURFACE: D2D1_COLOR_F = rgba(16, 18, 22, 0.98);
-pub const BG_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.06);
-pub const BG_CHIP: D2D1_COLOR_F = rgba(255, 255, 255, 0.045);
-pub const DIVIDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.065);
-pub const TRACK_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
-pub const ICON_BADGE_BG: D2D1_COLOR_F = rgb(24, 28, 35);
+/// Тёплая полупрозрачная серая вуаль поверх системного Acrylic DWM.
+pub const BG_GLASS_TINT: D2D1_COLOR_F = rgba(42, 44, 50, 0.44);
+/// Фоллбэк без системного Acrylic (мягкий тёпло-серый).
+pub const BG_SURFACE: D2D1_COLOR_F = rgb(36, 38, 44);
+pub const BG_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.11);
+pub const BG_CHIP: D2D1_COLOR_F = rgba(255, 255, 255, 0.075);
+pub const DIVIDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.095);
+pub const TRACK_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.17);
+pub const ICON_BADGE_BG: D2D1_COLOR_F = rgb(30, 33, 40);
 
-pub const TEXT_PRIMARY: D2D1_COLOR_F = rgb(242, 244, 247);
-pub const TEXT_SECONDARY: D2D1_COLOR_F = rgb(156, 163, 175);
-pub const TEXT_MUTED: D2D1_COLOR_F = rgb(110, 118, 130);
+pub const TEXT_PRIMARY: D2D1_COLOR_F = rgb(246, 247, 249);
+pub const TEXT_SECONDARY: D2D1_COLOR_F = rgba(246, 247, 249, 0.74);
+pub const TEXT_MUTED: D2D1_COLOR_F = rgba(246, 247, 249, 0.54);
 
 pub const LIME: D2D1_COLOR_F = rgb(184, 255, 44);
-pub const LIME_SOFT: D2D1_COLOR_F = rgba(184, 255, 44, 0.14);
-pub const RED: D2D1_COLOR_F = rgb(255, 90, 78);
+pub const LIME_SOFT: D2D1_COLOR_F = rgba(184, 255, 44, 0.18);
+pub const RED: D2D1_COLOR_F = rgb(255, 98, 86);
 
-/// Цвет DWM-рамки окна Win11 в формате `0x00BBGGRR`.
-pub const DWM_BORDER_COLORREF: u32 = 0x002E2824;
+/// Цвет тонкой стеклянной DWM-рамки окна Win11 в формате `0x00BBGGRR` (`#4A4D52`).
+pub const DWM_BORDER_COLORREF: u32 = 0x0052_4D4A;
 
 /// Контрастный цвет текста и иконки на панели задач с учётом темы Windows.
 pub fn taskbar_fg(light_taskbar: bool) -> D2D1_COLOR_F {
@@ -42,11 +45,11 @@ pub fn taskbar_fg(light_taskbar: bool) -> D2D1_COLOR_F {
     }
 }
 
-/// Приглушённый цвет разделителей на панели задач.
+/// Приглушённый цвет на панели задач.
 pub fn taskbar_muted(light_taskbar: bool) -> D2D1_COLOR_F {
     if light_taskbar {
-        rgba(24, 27, 32, 0.48)
+        rgba(24, 27, 32, 0.52)
     } else {
-        rgba(242, 244, 247, 0.48)
+        rgba(246, 247, 249, 0.52)
     }
 }

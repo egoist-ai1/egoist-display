@@ -1,7 +1,8 @@
 //! Конфигурация приложения Egoist Display и безопасная JSON-сериализация.
 
+use crate::schedule::{EyeCareConfig, ScheduleConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -23,6 +24,10 @@ pub struct AppConfig {
     pub linked: bool,
     pub wheel_step: u8,
     pub hidden_keys: BTreeSet<String>,
+    pub schedule: ScheduleConfig,
+    pub eye_care: EyeCareConfig,
+    /// Базовая яркость каждого монитора для плавного расписания (ключ -> 0..=100).
+    pub base_brightness: BTreeMap<String, u8>,
 }
 
 impl Default for AppConfig {
@@ -32,6 +37,9 @@ impl Default for AppConfig {
             linked: false,
             wheel_step: 5,
             hidden_keys: BTreeSet::new(),
+            schedule: ScheduleConfig::default(),
+            eye_care: EyeCareConfig::default(),
+            base_brightness: BTreeMap::new(),
         }
     }
 }
@@ -44,6 +52,7 @@ impl AppConfig {
         };
         let mut cfg = serde_json::from_str::<Self>(&raw).unwrap_or_default();
         cfg.wheel_step = cfg.wheel_step.clamp(1, 25);
+        cfg.eye_care.strength_pct = cfg.eye_care.strength_pct.clamp(5, 40);
         cfg
     }
 
@@ -87,6 +96,16 @@ mod tests {
             linked: true,
             wheel_step: 10,
             hidden_keys: BTreeSet::new(),
+            schedule: ScheduleConfig {
+                enabled: true,
+                ..ScheduleConfig::default()
+            },
+            eye_care: EyeCareConfig {
+                enabled: true,
+                strength_pct: 10,
+                only_at_night: false,
+            },
+            base_brightness: BTreeMap::from([("XMI27B2:UID4357".to_string(), 12)]),
         };
         assert!(cfg.toggle_hidden("XMI27B1:UID4355"));
         cfg.save(&cfg_path).expect("сохранение должно пройти");

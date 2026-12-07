@@ -7,10 +7,14 @@ use crate::ui::flyout::{FlyoutAction, FlyoutWindow};
 use crate::ui::taskbar::TaskbarWidget;
 use crate::ui::tooltip::TooltipWindow;
 use crate::ui::tray::{build_app_icon, TrayController};
-use display_core::{apply_delta, AppConfig, DisplayMode, MonitorSnapshot, RectI};
+use crate::ui::trim_working_set;
+use display_core::{
+    apply_delta, apply_schedule_offset, compute_schedule_offset, derive_base_brightness,
+    effective_eye_care_factor, AppConfig, DisplayMode, MonitorSnapshot, RectI,
+};
 use display_win::autostart;
 use display_win::logging::{config_path, log_line};
-use display_win::{enumerate_monitors, set_brightness_for_key, DisplayService};
+use display_win::{enumerate_monitors, set_brightness_for_key, DisplayService, GammaController};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -31,9 +35,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
 };
-use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
-};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -58,6 +61,7 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 7;
 const TIMER_REPOSITION_ID: usize = 1;
 const TIMER_DEBOUNCE_REFRESH_ID: usize = 2;
 const TIMER_TRIM_RAM_ID: usize = 3;
+const TIMER_SCHEDULE_ID: usize = 4;
 
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -68,10 +72,9 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 const HOST_CLASS_NAME: windows::core::PCWSTR = w!("EgoistDisplay_Host");
 
-fn trim_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
+fn local_minute_of_day() -> u16 {
+    let st = unsafe { GetLocalTime() };
+    st.wHour * 60 + st.wMinute
 }
 
 fn write_cli_line(text: &str) {
@@ -257,6 +260,7 @@ struct AppState {
     flyout: Option<FlyoutWindow>,
     tray: TrayController,
     service: Option<DisplayService>,
+    gamma: GammaController,
     app_icon: Option<HICON>,
     light_theme: bool,
     last_log_sig: String,
@@ -264,6 +268,67 @@ struct AppState {
 }
 
 impl AppState {
+    fn current_offset(&self) -> i8 {
+        compute_schedule_offset(&self.config.schedule, local_minute_of_day())
+    }
+
+    fn apply_eye_care_now(&mut self) {
+        let min = local_minute_of_day();
+        let factor = effective_eye_care_factor(&self.config.eye_care, &self.config.schedule, min);
+        let devs: Vec<String> = self
+            .monitors
+            .iter()
+            .map(|m| m.device_name.clone())
+            .collect();
+        self.gamma
+            .apply_all(&devs, self.config.eye_care.strength_pct, factor);
+    }
+
+    fn seed_missing_bases(&mut self) -> bool {
+        let offset = self.current_offset();
+        let mut changed = false;
+        for m in &self.monitors {
+            if m.ddc_ok && !self.config.base_brightness.contains_key(&m.key) {
+                if let Some(cur) = m.brightness {
+                    self.config
+                        .base_brightness
+                        .insert(m.key.clone(), derive_base_brightness(cur, offset));
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn apply_schedule_step(&mut self) -> bool {
+        if !self.config.schedule.enabled || self.monitors.is_empty() {
+            return false;
+        }
+        let seeded = self.seed_missing_bases();
+        let offset = self.current_offset();
+        let mut updates = Vec::new();
+        for m in &mut self.monitors {
+            if !m.ddc_ok {
+                continue;
+            }
+            if let Some(&base) = self.config.base_brightness.get(&m.key) {
+                let target = apply_schedule_offset(base, offset);
+                if m.brightness != Some(target) {
+                    m.brightness = Some(target);
+                    updates.push((m.key.clone(), target));
+                }
+            }
+        }
+        if !updates.is_empty() {
+            if let Some(ref svc) = self.service {
+                for (key, pct) in updates {
+                    svc.set_brightness(key, pct);
+                }
+            }
+        }
+        seeded
+    }
+
     fn sync_ui(&mut self) {
         for m in &mut self.monitors {
             m.hidden = self.config.hidden_keys.contains(&m.key);
@@ -292,7 +357,12 @@ impl AppState {
         self.tray.set_visible(show_tray, &self.d2d, &self.monitors);
 
         if let Some(ref flyout) = self.flyout {
-            flyout.update_data(&self.monitors, &self.config, autostart::is_enabled());
+            flyout.update_data(
+                &self.monitors,
+                &self.config,
+                local_minute_of_day(),
+                autostart::is_enabled(),
+            );
         }
     }
 
@@ -336,7 +406,6 @@ impl AppState {
             if let Some(ref f) = self.flyout {
                 f.hide();
             }
-            trim_working_set();
             return;
         }
         if just_closed {
@@ -350,7 +419,14 @@ impl AppState {
         let anchor = self.anchor_rect(from_tray);
         let dpi = self.current_dpi();
         if let Some(ref flyout) = self.flyout {
-            flyout.show(anchor, &self.monitors, &self.config, autostart::is_enabled(), dpi);
+            flyout.show(
+                anchor,
+                &self.monitors,
+                &self.config,
+                local_minute_of_day(),
+                autostart::is_enabled(),
+                dpi,
+            );
         }
     }
 
@@ -386,6 +462,7 @@ impl AppState {
             return;
         }
         let delta = steps * self.config.wheel_step as i16;
+        let offset = self.current_offset();
         let has_visible = self.monitors.iter().any(|m| !m.hidden && m.ddc_ok);
         let mut changed = Vec::new();
         for m in &mut self.monitors {
@@ -406,6 +483,17 @@ impl AppState {
         if changed.is_empty() {
             return;
         }
+        let save_bases = self.config.schedule.enabled;
+        for (key, pct) in &changed {
+            if save_bases {
+                self.config
+                    .base_brightness
+                    .insert(key.clone(), derive_base_brightness(*pct, offset));
+            }
+        }
+        if save_bases {
+            let _ = self.config.save(&config_path());
+        }
         if let Some(ref svc) = self.service {
             for (key, pct) in changed {
                 svc.set_brightness(key, pct);
@@ -424,11 +512,18 @@ impl AppState {
             return;
         }
         let mut save_needed = false;
+        let offset = self.current_offset();
         for act in actions {
             match act {
                 FlyoutAction::SetBrightness { key, percent } => {
                     if let Some(m) = self.monitors.iter_mut().find(|x| x.key == key) {
                         m.brightness = Some(percent);
+                    }
+                    if self.config.schedule.enabled {
+                        self.config
+                            .base_brightness
+                            .insert(key.clone(), derive_base_brightness(percent, offset));
+                        save_needed = true;
                     }
                     if let Some(ref svc) = self.service {
                         svc.set_brightness(key, percent);
@@ -444,6 +539,13 @@ impl AppState {
                             m.key.clone()
                         })
                         .collect();
+                    if self.config.schedule.enabled {
+                        let base = derive_base_brightness(percent, offset);
+                        for key in &targets {
+                            self.config.base_brightness.insert(key.clone(), base);
+                        }
+                        save_needed = true;
+                    }
                     if let Some(ref svc) = self.service {
                         for key in targets {
                             svc.set_brightness(key, percent);
@@ -453,6 +555,39 @@ impl AppState {
                 FlyoutAction::ToggleLinked => {
                     self.config.linked = !self.config.linked;
                     save_needed = true;
+                }
+                FlyoutAction::ToggleSchedule => {
+                    self.config.schedule.enabled = !self.config.schedule.enabled;
+                    if self.config.schedule.enabled {
+                        let off = self.current_offset();
+                        for m in &self.monitors {
+                            if m.ddc_ok {
+                                if let Some(cur) = m.brightness {
+                                    self.config
+                                        .base_brightness
+                                        .insert(m.key.clone(), derive_base_brightness(cur, off));
+                                }
+                            }
+                        }
+                    }
+                    self.apply_eye_care_now();
+                    save_needed = true;
+                }
+                FlyoutAction::ToggleEyeCare => {
+                    self.config.eye_care.enabled = !self.config.eye_care.enabled;
+                    self.apply_eye_care_now();
+                    save_needed = true;
+                }
+                FlyoutAction::AdjustEyeCareStrength(delta) => {
+                    let next = (i16::from(self.config.eye_care.strength_pct) + i16::from(delta))
+                        .clamp(5, 40) as u8;
+                    if next != self.config.eye_care.strength_pct {
+                        self.config.eye_care.strength_pct = next;
+                        if self.config.eye_care.enabled {
+                            self.apply_eye_care_now();
+                        }
+                        save_needed = true;
+                    }
                 }
                 FlyoutAction::Refresh => {
                     if let Some(ref svc) = self.service {
@@ -475,6 +610,7 @@ impl AppState {
                     autostart::set_enabled(target);
                 }
                 FlyoutAction::Quit => {
+                    self.gamma.restore_all();
                     let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                     return;
                 }
@@ -489,6 +625,7 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        self.gamma.restore_all();
         self.service = None;
         self.widget = None;
         self.tooltip = None;
@@ -568,6 +705,7 @@ fn main() {
         flyout: None,
         tray: TrayController::new(HWND::default(), WM_TRAY_CALLBACK),
         service: None,
+        gamma: GammaController::new(),
         app_icon,
         light_theme,
         last_log_sig: String::new(),
@@ -641,8 +779,9 @@ fn main() {
     }
 
     unsafe {
-        SetTimer(Some(hwnd), TIMER_REPOSITION_ID, 500, None);
+        SetTimer(Some(hwnd), TIMER_REPOSITION_ID, 1000, None);
         SetTimer(Some(hwnd), TIMER_TRIM_RAM_ID, 60_000, None);
+        SetTimer(Some(hwnd), TIMER_SCHEDULE_ID, 60_000, None);
     }
     trim_working_set();
 
@@ -661,6 +800,7 @@ fn main() {
         let _ = KillTimer(Some(hwnd), TIMER_REPOSITION_ID);
         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
         let _ = KillTimer(Some(hwnd), TIMER_TRIM_RAM_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_SCHEDULE_ID);
         drop(Box::from_raw(state_ptr));
         CoUninitialize();
     }
@@ -709,6 +849,10 @@ unsafe extern "system" fn host_wnd_proc(
                     log_line(&format!("Мониторы ({}): {joined}", list.len()));
                 }
                 st.monitors = list;
+                if st.apply_schedule_step() {
+                    let _ = st.config.save(&config_path());
+                }
+                st.apply_eye_care_now();
                 st.sync_ui();
             }
             LRESULT(0)
@@ -777,6 +921,13 @@ unsafe extern "system" fn host_wnd_proc(
                 if need_reattach && want_widget {
                     st.sync_ui();
                 }
+            } else if wp.0 == TIMER_SCHEDULE_ID {
+                let save_b = st.apply_schedule_step();
+                if save_b {
+                    let _ = st.config.save(&config_path());
+                }
+                st.apply_eye_care_now();
+                st.sync_ui();
             } else if wp.0 == TIMER_DEBOUNCE_REFRESH_ID {
                 let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
                 if let Some(ref svc) = st.service {

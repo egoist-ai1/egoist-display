@@ -1,9 +1,9 @@
-//! Компактная минималистичная всплывающая подсказка Egoist Display.
+//! Полупрозрачная (Win11 Acrylic) всплывающая подсказка Egoist Display.
 
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::icons::draw_monitor;
 use crate::ui::theme::{
-    BG_SURFACE, DIVIDER, RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_GLASS_TINT, BG_SURFACE, DIVIDER, RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::{apply_win11_card_chrome, monitor_work_area};
 use display_core::{clamp_popup_rect, MonitorSnapshot, RectI, SizeI};
@@ -30,6 +30,7 @@ struct TooltipState {
     d2d: Rc<D2DContext>,
     monitors: Vec<MonitorSnapshot>,
     dpi: u32,
+    acrylic: bool,
 }
 
 pub struct TooltipWindow {
@@ -58,6 +59,7 @@ impl TooltipWindow {
             d2d,
             monitors: Vec::new(),
             dpi: dpi.max(96),
+            acrylic: false,
         }));
 
         let hwnd = unsafe {
@@ -77,7 +79,7 @@ impl TooltipWindow {
             )
         }?;
 
-        apply_win11_card_chrome(hwnd);
+        state.borrow_mut().acrylic = apply_win11_card_chrome(hwnd);
         Ok(Self { hwnd, state })
     }
 
@@ -139,18 +141,18 @@ fn px(v: f32, dpi: u32) -> f32 {
 
 fn calc_size(st: &TooltipState) -> (i32, i32) {
     let dpi = st.dpi;
-    let w = px(270.0, dpi);
+    let w = px(292.0, dpi);
     if st.monitors.is_empty() {
-        return (px(220.0, dpi).round() as i32, px(42.0, dpi).round() as i32);
+        return (px(236.0, dpi).round() as i32, px(46.0, dpi).round() as i32);
     }
-    let pad_y = px(9.0, dpi);
-    let row_h = px(34.0, dpi);
+    let pad_y = px(11.0, dpi);
+    let row_h = px(38.0, dpi);
     let gap = px(10.0, dpi);
     let hint_h = px(18.0, dpi);
     let h = pad_y * 2.0
         + (st.monitors.len() as f32) * row_h
         + ((st.monitors.len() - 1) as f32) * gap
-        + px(6.0, dpi)
+        + px(7.0, dpi)
         + hint_h;
     (w.round() as i32, h.round() as i32)
 }
@@ -185,26 +187,32 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
     let h = (cr.bottom - cr.top).max(1);
     let dpi = st.dpi;
 
-    if let Ok(surf) = Surface::new_opaque(&st.d2d, w, h) {
-        surf.begin(BG_SURFACE);
+    let surf_res = if st.acrylic {
+        Surface::new_transparent(&st.d2d, w, h)
+    } else {
+        Surface::new_opaque(&st.d2d, w, h)
+    };
 
-        let pad_x = px(12.0, dpi);
-        let pad_y = px(9.0, dpi);
-        let row_h = px(34.0, dpi);
+    if let Ok(surf) = surf_res {
+        surf.begin(if st.acrylic { BG_GLASS_TINT } else { BG_SURFACE });
+
+        let pad_x = px(14.0, dpi);
+        let pad_y = px(11.0, dpi);
+        let row_h = px(38.0, dpi);
         let gap = px(10.0, dpi);
         let ui_fam = st.d2d.ui_font_family();
 
         let fmt_name = st
             .d2d
-            .text_format(ui_fam, px(12.0, dpi), Weight::SemiBold, TextAlign::Left)
+            .text_format(ui_fam, px(13.0, dpi), Weight::Medium, TextAlign::Left)
             .ok();
         let fmt_sub = st
             .d2d
-            .text_format(ui_fam, px(10.5, dpi), Weight::Regular, TextAlign::Left)
+            .text_format(ui_fam, px(11.5, dpi), Weight::Regular, TextAlign::Left)
             .ok();
         let fmt_pct = st
             .d2d
-            .text_format(ui_fam, px(12.0, dpi), Weight::SemiBold, TextAlign::Right)
+            .text_format(ui_fam, px(13.5, dpi), Weight::SemiBold, TextAlign::Right)
             .ok();
 
         if st.monitors.is_empty() {
@@ -237,26 +245,26 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                     );
                 }
 
-                let icon_sz = px(14.0, dpi);
+                let icon_sz = px(15.0, dpi);
                 let icon_rect = D2D_RECT_F {
                     left: pad_x,
-                    top: y + px(2.0, dpi),
+                    top: y + px(2.5, dpi),
                     right: pad_x + icon_sz,
-                    bottom: y + px(2.0, dpi) + icon_sz,
+                    bottom: y + px(2.5, dpi) + icon_sz,
                 };
                 draw_monitor(&surf, icon_rect, m.is_portrait(), TEXT_PRIMARY);
 
-                let pct_w = px(42.0, dpi);
+                let pct_w = px(44.0, dpi);
                 let name_right = w as f32 - pad_x - pct_w - px(8.0, dpi);
                 if let Some(ref fnm) = fmt_name {
                     surf.draw_text(
                         &m.name,
                         fnm,
                         D2D_RECT_F {
-                            left: icon_rect.right + px(8.0, dpi),
+                            left: icon_rect.right + px(9.0, dpi),
                             top: y,
                             right: name_right,
-                            bottom: y + px(18.0, dpi),
+                            bottom: y + px(20.0, dpi),
                         },
                         TEXT_PRIMARY,
                     );
@@ -271,7 +279,7 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                             left: w as f32 - pad_x - pct_w,
                             top: y,
                             right: w as f32 - pad_x,
-                            bottom: y + px(18.0, dpi),
+                            bottom: y + px(20.0, dpi),
                         },
                         if m.ddc_ok { TEXT_PRIMARY } else { RED },
                     );
@@ -282,8 +290,8 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                         &format_tooltip_subtitle(m),
                         fsub,
                         D2D_RECT_F {
-                            left: icon_rect.right + px(8.0, dpi),
-                            top: y + px(18.0, dpi),
+                            left: icon_rect.right + px(9.0, dpi),
+                            top: y + px(20.0, dpi),
                             right: w as f32 - pad_x,
                             bottom: y + row_h,
                         },
@@ -300,7 +308,7 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                     fsub,
                     D2D_RECT_F {
                         left: pad_x,
-                        top: y - gap + px(5.0, dpi),
+                        top: y - gap + px(6.0, dpi),
                         right: w as f32 - pad_x,
                         bottom: h as f32 - pad_y + px(2.0, dpi),
                     },

@@ -1,15 +1,16 @@
-//! Минималистичное всплывающее меню Egoist Display: ползунки яркости, связка, пресеты и быстрые действия.
+//! Стеклянное (Win11 Acrylic / iOS) всплывающее меню Egoist Display:
+//! ползунки яркости, связка, пресеты, плавное расписание 07:00–17:00 (±5%) и защита глаз 10%.
 
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::icons::{draw_eye, draw_link, draw_monitor, draw_refresh};
 use crate::ui::theme::{
-    BG_CHIP, BG_HOVER, BG_SURFACE, DIVIDER, LIME, LIME_SOFT, RED, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, TRACK_BG,
+    BG_CHIP, BG_GLASS_TINT, BG_HOVER, BG_SURFACE, DIVIDER, LIME, LIME_SOFT, RED, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, TRACK_BG,
 };
-use crate::ui::{apply_win11_card_chrome, monitor_work_area};
+use crate::ui::{apply_win11_card_chrome, monitor_work_area, trim_working_set};
 use display_core::{
-    apply_delta, clamp_popup_rect, slider_x_to_percent, AppConfig, DisplayMode, MonitorSnapshot,
-    RectI, SizeI,
+    apply_delta, clamp_popup_rect, schedule_phase_label_ru, slider_x_to_percent, AppConfig,
+    DisplayMode, MonitorSnapshot, RectI, SizeI,
 };
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -45,6 +46,9 @@ pub enum FlyoutAction {
     SetBrightness { key: String, percent: u8 },
     SetAllBrightness(u8),
     ToggleLinked,
+    ToggleSchedule,
+    ToggleEyeCare,
+    AdjustEyeCareStrength(i8),
     Refresh,
     ToggleHidden(String),
     ToggleDisplayMode,
@@ -59,6 +63,8 @@ enum HitTarget {
     ToggleEye(String),
     Slider { key: String, index: usize },
     Preset(u8),
+    ToggleSchedule,
+    ToggleEyeCare,
     DisplayMode,
     Autostart,
     Quit,
@@ -78,8 +84,10 @@ struct FlyoutState {
     action_msg: u32,
     monitors: Vec<MonitorSnapshot>,
     config: AppConfig,
+    minute_of_day: u16,
     autostart_on: bool,
     dpi: u32,
+    acrylic: bool,
     hover_idx: Option<usize>,
     drag_key: Option<(String, f32, f32)>,
     scroll_y: f32,
@@ -122,8 +130,10 @@ impl FlyoutWindow {
             action_msg,
             monitors: Vec::new(),
             config: AppConfig::default(),
+            minute_of_day: 720,
             autostart_on: false,
             dpi: dpi.max(96),
+            acrylic: false,
             hover_idx: None,
             drag_key: None,
             scroll_y: 0.0,
@@ -150,7 +160,7 @@ impl FlyoutWindow {
             )
         }?;
 
-        apply_win11_card_chrome(hwnd);
+        state.borrow_mut().acrylic = apply_win11_card_chrome(hwnd);
         Ok(Self { hwnd, state })
     }
 
@@ -170,6 +180,7 @@ impl FlyoutWindow {
         anchor: RectI,
         monitors: &[MonitorSnapshot],
         config: &AppConfig,
+        minute_of_day: u16,
         autostart_on: bool,
         dpi: u32,
     ) {
@@ -177,6 +188,7 @@ impl FlyoutWindow {
             let mut st = self.state.borrow_mut();
             st.monitors = monitors.to_vec();
             st.config = config.clone();
+            st.minute_of_day = minute_of_day;
             st.autostart_on = autostart_on;
             st.dpi = dpi.max(96);
             st.hover_idx = None;
@@ -214,7 +226,13 @@ impl FlyoutWindow {
         }
     }
 
-    pub fn update_data(&self, monitors: &[MonitorSnapshot], config: &AppConfig, autostart_on: bool) {
+    pub fn update_data(
+        &self,
+        monitors: &[MonitorSnapshot],
+        config: &AppConfig,
+        minute_of_day: u16,
+        autostart_on: bool,
+    ) {
         if !self.is_visible() {
             return;
         }
@@ -222,6 +240,7 @@ impl FlyoutWindow {
             let mut st = self.state.borrow_mut();
             st.monitors = monitors.to_vec();
             st.config = config.clone();
+            st.minute_of_day = minute_of_day;
             st.autostart_on = autostart_on;
             let (_, _, content_h, body_h) = calc_flyout_layout(&st.monitors, st.dpi);
             st.max_scroll_y = (content_h - body_h).max(0.0);
@@ -246,6 +265,7 @@ impl FlyoutWindow {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        trim_working_set();
     }
 
     pub fn take_actions(&self) -> Vec<FlyoutAction> {
@@ -267,22 +287,23 @@ fn px(v: f32, dpi: u32) -> f32 {
 
 fn calc_content_height(monitors: &[MonitorSnapshot], dpi: u32) -> f32 {
     if monitors.is_empty() {
-        return px(54.0, dpi);
+        return px(58.0, dpi);
     }
-    let row_h = px(64.0, dpi);
+    let row_h = px(70.0, dpi);
     let gap = px(12.0, dpi);
     (monitors.len() as f32) * row_h + ((monitors.len() - 1) as f32) * gap
 }
 
 fn calc_flyout_layout(monitors: &[MonitorSnapshot], dpi: u32) -> (i32, i32, f32, f32) {
-    let width = px(304.0, dpi);
-    let pad_y = px(12.0, dpi);
-    let header_h = px(26.0, dpi);
-    let presets_h = px(24.0, dpi);
-    let footer_h = px(28.0, dpi);
+    let width = px(320.0, dpi);
+    let pad_y = px(14.0, dpi);
+    let header_h = px(28.0, dpi);
+    let presets_h = px(26.0, dpi);
+    let modes_h = px(30.0, dpi);
+    let footer_h = px(30.0, dpi);
 
     let content_h = calc_content_height(monitors, dpi);
-    let body_h = content_h.min(px(340.0, dpi));
+    let body_h = content_h.min(px(330.0, dpi));
 
     let total_h = pad_y
         + header_h
@@ -290,6 +311,8 @@ fn calc_flyout_layout(monitors: &[MonitorSnapshot], dpi: u32) -> (i32, i32, f32,
         + body_h
         + px(12.0, dpi)
         + presets_h
+        + px(8.0, dpi)
+        + modes_h
         + px(14.0, dpi)
         + footer_h
         + pad_y;
@@ -346,53 +369,59 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
 
     st.zones.clear();
 
-    if let Ok(surf) = Surface::new_opaque(&st.d2d, w, h) {
-        surf.begin(BG_SURFACE);
+    let surf_res = if st.acrylic {
+        Surface::new_transparent(&st.d2d, w, h)
+    } else {
+        Surface::new_opaque(&st.d2d, w, h)
+    };
 
-        let pad_x = px(14.0, dpi);
-        let pad_y = px(12.0, dpi);
+    if let Ok(surf) = surf_res {
+        surf.begin(if st.acrylic { BG_GLASS_TINT } else { BG_SURFACE });
+
+        let pad_x = px(16.0, dpi);
+        let pad_y = px(14.0, dpi);
         let disp = st.d2d.display_font_family();
         let ui = st.d2d.ui_font_family();
 
         let fmt_title = st
             .d2d
-            .text_format(ui, px(12.0, dpi), Weight::SemiBold, TextAlign::Left)
+            .text_format(disp, px(13.5, dpi), Weight::SemiBold, TextAlign::Left)
             .ok();
         let fmt_count = st
             .d2d
-            .text_format(ui, px(11.0, dpi), Weight::Regular, TextAlign::Right)
+            .text_format(ui, px(11.5, dpi), Weight::Regular, TextAlign::Right)
             .ok();
         let fmt_name = st
             .d2d
-            .text_format(ui, px(12.5, dpi), Weight::SemiBold, TextAlign::Left)
+            .text_format(ui, px(13.5, dpi), Weight::Medium, TextAlign::Left)
             .ok();
         let fmt_meta = st
             .d2d
-            .text_format(ui, px(10.5, dpi), Weight::Regular, TextAlign::Left)
+            .text_format(ui, px(11.5, dpi), Weight::Regular, TextAlign::Left)
             .ok();
         let fmt_pct = st
             .d2d
-            .text_format(disp, px(14.5, dpi), Weight::SemiBold, TextAlign::Right)
+            .text_format(disp, px(15.5, dpi), Weight::SemiBold, TextAlign::Right)
             .ok();
         let fmt_btn = st
             .d2d
-            .text_format(ui, px(11.0, dpi), Weight::Medium, TextAlign::Center)
+            .text_format(ui, px(12.0, dpi), Weight::Medium, TextAlign::Center)
             .ok();
 
-        // Шапка: заголовок, счётчик, кнопка связки и кнопка обновления
-        let header_h = px(26.0, dpi);
-        let btn_sz = px(24.0, dpi);
+        // Шапка
+        let header_h = px(28.0, dpi);
+        let btn_sz = px(26.0, dpi);
         let ref_btn = D2D_RECT_F {
             left: w as f32 - pad_x - btn_sz,
-            top: pad_y,
+            top: pad_y + px(1.0, dpi),
             right: w as f32 - pad_x,
-            bottom: pad_y + btn_sz,
+            bottom: pad_y + px(1.0, dpi) + btn_sz,
         };
         let link_btn = D2D_RECT_F {
             left: ref_btn.left - px(4.0, dpi) - btn_sz,
-            top: pad_y,
+            top: ref_btn.top,
             right: ref_btn.left - px(4.0, dpi),
-            bottom: pad_y + btn_sz,
+            bottom: ref_btn.bottom,
         };
 
         if let Some(ref ft) = fmt_title {
@@ -402,7 +431,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                 D2D_RECT_F {
                     left: pad_x,
                     top: pad_y,
-                    right: pad_x + px(125.0, dpi),
+                    right: pad_x + px(132.0, dpi),
                     bottom: pad_y + header_h,
                 },
                 TEXT_PRIMARY,
@@ -413,7 +442,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                 &count_label_ru(st.monitors.len()),
                 fc,
                 D2D_RECT_F {
-                    left: pad_x + px(120.0, dpi),
+                    left: pad_x + px(124.0, dpi),
                     top: pad_y,
                     right: link_btn.left - px(8.0, dpi),
                     bottom: pad_y + header_h,
@@ -430,17 +459,17 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
             target: HitTarget::ToggleLinked,
         });
         if st.config.linked {
-            surf.fill_rounded_rect(link_btn, px(6.0, dpi), LIME_SOFT);
+            surf.fill_rounded_rect(link_btn, px(7.0, dpi), LIME_SOFT);
         } else if st.hover_idx == Some(link_idx) {
-            surf.fill_rounded_rect(link_btn, px(6.0, dpi), BG_HOVER);
+            surf.fill_rounded_rect(link_btn, px(7.0, dpi), BG_HOVER);
         }
         draw_link(
             &surf,
             D2D_RECT_F {
-                left: link_btn.left + px(4.5, dpi),
-                top: link_btn.top + px(4.5, dpi),
-                right: link_btn.right - px(4.5, dpi),
-                bottom: link_btn.bottom - px(4.5, dpi),
+                left: link_btn.left + px(5.0, dpi),
+                top: link_btn.top + px(5.0, dpi),
+                right: link_btn.right - px(5.0, dpi),
+                bottom: link_btn.bottom - px(5.0, dpi),
             },
             if st.config.linked {
                 LIME
@@ -459,16 +488,16 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
             target: HitTarget::Refresh,
         });
         if st.hover_idx == Some(ref_idx) {
-            surf.fill_rounded_rect(ref_btn, px(6.0, dpi), BG_HOVER);
+            surf.fill_rounded_rect(ref_btn, px(7.0, dpi), BG_HOVER);
         }
         draw_refresh(
             &st.d2d,
             &surf,
             D2D_RECT_F {
-                left: ref_btn.left + px(5.0, dpi),
-                top: ref_btn.top + px(5.0, dpi),
-                right: ref_btn.right - px(5.0, dpi),
-                bottom: ref_btn.bottom - px(5.0, dpi),
+                left: ref_btn.left + px(5.5, dpi),
+                top: ref_btn.top + px(5.5, dpi),
+                right: ref_btn.right - px(5.5, dpi),
+                bottom: ref_btn.bottom - px(5.5, dpi),
             },
             if st.hover_idx == Some(ref_idx) {
                 LIME
@@ -488,10 +517,12 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
             DIVIDER,
         );
 
-        let footer_btn_h = px(28.0, dpi);
+        let footer_btn_h = px(30.0, dpi);
         let footer_div_y = (h as f32 - pad_y - footer_btn_h - px(7.0, dpi)).round();
-        let presets_h = px(24.0, dpi);
-        let presets_top = footer_div_y - px(7.0, dpi) - presets_h;
+        let modes_h = px(30.0, dpi);
+        let modes_top = footer_div_y - px(7.0, dpi) - modes_h;
+        let presets_h = px(26.0, dpi);
+        let presets_top = modes_top - px(8.0, dpi) - presets_h;
         let body_top = head_div_y + px(8.0, dpi);
         let body_bottom = (presets_top - px(8.0, dpi)).max(body_top + 1.0);
         let body_h = body_bottom - body_top;
@@ -508,7 +539,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         };
         surf.push_clip(body_clip);
 
-        let row_h = px(64.0, dpi);
+        let row_h = px(70.0, dpi);
         let gap = px(12.0, dpi);
         let mut y = body_top - st.scroll_y;
 
@@ -521,7 +552,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                         left: pad_x,
                         top: y + px(4.0, dpi),
                         right: w as f32 - pad_x,
-                        bottom: y + px(24.0, dpi),
+                        bottom: y + px(26.0, dpi),
                     },
                     TEXT_SECONDARY,
                 );
@@ -532,9 +563,9 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     fm,
                     D2D_RECT_F {
                         left: pad_x,
-                        top: y + px(24.0, dpi),
+                        top: y + px(26.0, dpi),
                         right: w as f32 - pad_x,
-                        bottom: y + px(44.0, dpi),
+                        bottom: y + px(46.0, dpi),
                     },
                     TEXT_MUTED,
                 );
@@ -567,8 +598,8 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                 let eye_rect = D2D_RECT_F {
                     left: pad_x - px(2.0, dpi),
                     top: y + px(2.0, dpi),
-                    right: pad_x + px(22.0, dpi),
-                    bottom: y + px(26.0, dpi),
+                    right: pad_x + px(23.0, dpi),
+                    bottom: y + px(27.0, dpi),
                 };
                 let hit_top = eye_rect.top.max(body_top);
                 let hit_bottom = eye_rect.bottom.min(body_bottom);
@@ -590,14 +621,14 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     false
                 };
                 if eye_hovered {
-                    surf.fill_rounded_rect(eye_rect, px(6.0, dpi), BG_HOVER);
+                    surf.fill_rounded_rect(eye_rect, px(7.0, dpi), BG_HOVER);
                 }
 
                 let glyph_box = D2D_RECT_F {
-                    left: eye_rect.left + px(4.0, dpi),
-                    top: eye_rect.top + px(4.0, dpi),
-                    right: eye_rect.right - px(4.0, dpi),
-                    bottom: eye_rect.bottom - px(4.0, dpi),
+                    left: eye_rect.left + px(4.5, dpi),
+                    top: eye_rect.top + px(4.5, dpi),
+                    right: eye_rect.right - px(4.5, dpi),
+                    bottom: eye_rect.bottom - px(4.5, dpi),
                 };
                 if eye_hovered || is_hidden {
                     draw_eye(
@@ -611,8 +642,8 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     draw_monitor(&surf, glyph_box, m.is_portrait(), TEXT_PRIMARY);
                 }
 
-                let pct_w = px(48.0, dpi);
-                let name_left = eye_rect.right + px(6.0, dpi);
+                let pct_w = px(50.0, dpi);
+                let name_left = eye_rect.right + px(7.0, dpi);
                 let name_right = w as f32 - pad_x - pct_w - px(8.0, dpi);
 
                 let is_dragging_this = st
@@ -620,10 +651,9 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     .as_ref()
                     .is_some_and(|(dk, _, _)| dk == &m.key);
 
-                // Область ползунка
-                let slider_top = y + px(40.0, dpi);
-                let slider_bottom = slider_top + px(22.0, dpi);
-                let knob_r = px(5.5, dpi);
+                let slider_top = y + px(44.0, dpi);
+                let slider_bottom = slider_top + px(24.0, dpi);
+                let knob_r = px(6.5, dpi);
                 let track_left = pad_x + knob_r;
                 let track_right = (w as f32 - pad_x - knob_r).max(track_left + 10.0);
 
@@ -672,7 +702,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                             left: w as f32 - pad_x - pct_w,
                             top: y,
                             right: w as f32 - pad_x,
-                            bottom: y + px(21.0, dpi),
+                            bottom: y + px(22.0, dpi),
                         },
                         pct_color,
                     );
@@ -686,7 +716,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                             left: name_left,
                             top: y,
                             right: name_right,
-                            bottom: y + px(20.0, dpi),
+                            bottom: y + px(21.0, dpi),
                         },
                         if is_hidden {
                             TEXT_SECONDARY
@@ -702,17 +732,17 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                         fm,
                         D2D_RECT_F {
                             left: name_left,
-                            top: y + px(20.0, dpi),
+                            top: y + px(21.0, dpi),
                             right: w as f32 - pad_x,
-                            bottom: y + px(36.0, dpi),
+                            bottom: y + px(38.0, dpi),
                         },
                         if m.ddc_ok { TEXT_MUTED } else { RED },
                     );
                 }
 
-                // Трек ползунка
+                // Стеклянный ползунок (5 px трек + 13–14 px объёмный бегунок)
                 let track_cy = (slider_top + slider_bottom) * 0.5;
-                let track_h = px(4.0, dpi);
+                let track_h = px(5.0, dpi);
                 let track_rect = D2D_RECT_F {
                     left: track_left,
                     top: track_cy - track_h * 0.5,
@@ -738,7 +768,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                         );
                     }
                     let r_draw = if is_dragging_this || slider_hovered {
-                        knob_r + px(1.0, dpi)
+                        knob_r + px(0.8, dpi)
                     } else {
                         knob_r
                     };
@@ -774,7 +804,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
 
         surf.pop_clip();
 
-        // Быстрые пресеты яркости: 5% · 30% · 65% · 100%
+        // Быстрые пресеты: 5% · 30% · 65% · 100%
         let inner_w = w as f32 - pad_x * 2.0;
         let preset_gap = px(6.0, dpi);
         let preset_w = (inner_w - preset_gap * 3.0) / 4.0;
@@ -814,12 +844,102 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
             } else {
                 BG_CHIP
             };
-            surf.fill_rounded_rect(p_rect, px(6.0, dpi), bg);
+            surf.fill_rounded_rect(p_rect, px(8.0, dpi), bg);
             if let Some(ref fb) = fmt_btn {
                 surf.draw_text(
                     &format!("{val}%"),
                     fb,
                     p_rect,
+                    if active {
+                        LIME
+                    } else if hov {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                );
+            }
+        }
+
+        // Два стеклянных тумблера: Расписание 07–17 (±5%) и Защита глаз (10% по умолчанию)
+        let mode_gap = px(6.0, dpi);
+        let mode_w = (inner_w - mode_gap) * 0.5;
+        let sched_rect = D2D_RECT_F {
+            left: pad_x,
+            top: modes_top,
+            right: pad_x + mode_w,
+            bottom: modes_top + modes_h,
+        };
+        let eye_care_rect = D2D_RECT_F {
+            left: pad_x + mode_w + mode_gap,
+            top: modes_top,
+            right: w as f32 - pad_x,
+            bottom: modes_top + modes_h,
+        };
+        let sched_lbl = if st.config.schedule.enabled {
+            schedule_phase_label_ru(&st.config.schedule, st.minute_of_day)
+        } else {
+            "Авто 07–17".to_string()
+        };
+        let eye_lbl = format!("Глаза −{}%", st.config.eye_care.strength_pct);
+        let chips = [
+            (
+                sched_rect,
+                sched_lbl,
+                st.config.schedule.enabled,
+                HitTarget::ToggleSchedule,
+            ),
+            (
+                eye_care_rect,
+                eye_lbl,
+                st.config.eye_care.enabled,
+                HitTarget::ToggleEyeCare,
+            ),
+        ];
+        for (rect, lbl, active, target) in chips {
+            let z_idx = st.zones.len();
+            st.zones.push(HitZone {
+                rect,
+                track_left: 0.0,
+                track_right: 0.0,
+                target,
+            });
+            let hov = st.hover_idx == Some(z_idx);
+            let bg = if active {
+                LIME_SOFT
+            } else if hov {
+                BG_HOVER
+            } else {
+                BG_CHIP
+            };
+            surf.fill_rounded_rect(rect, px(8.0, dpi), bg);
+            if active {
+                let dot_r = px(2.5, dpi);
+                surf.fill_ellipse(
+                    Vector2 {
+                        X: rect.left + px(11.0, dpi),
+                        Y: (rect.top + rect.bottom) * 0.5,
+                    },
+                    dot_r,
+                    dot_r,
+                    LIME,
+                );
+            }
+            if let Some(ref fb) = fmt_btn {
+                let text_rect = if active {
+                    D2D_RECT_F {
+                        left: rect.left + px(11.0, dpi),
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    }
+                } else {
+                    rect
+                };
+                surf.draw_text(
+                    &lbl,
+                    fb,
+                    text_rect,
                     if active {
                         LIME
                     } else if hov {
@@ -900,7 +1020,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
             });
             let hovered = st.hover_idx == Some(z_idx);
             if hovered {
-                surf.fill_rounded_rect(rect, px(6.0, dpi), BG_HOVER);
+                surf.fill_rounded_rect(rect, px(8.0, dpi), BG_HOVER);
             }
             let txt_col = if is_danger && hovered {
                 RED
@@ -1087,63 +1207,71 @@ unsafe extern "system" fn wnd_proc(
                 let delta = ((wp.0 >> 16) as u16) as i16;
                 let steps = delta / 120;
                 if steps != 0 {
-                    // Если курсор над строкой слайдера — меняем яркость, иначе прокручиваем список
-                    let hovered_slider = st
+                    let hovered_target = st
                         .hover_idx
                         .and_then(|idx| st.zones.get(idx))
-                        .and_then(|z| match &z.target {
-                            HitTarget::Slider { key, .. } => Some(key.clone()),
-                            _ => None,
-                        });
-                    if let Some(key) = hovered_slider {
-                        let fine = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
-                        let step = if fine { 1 } else { st.config.wheel_step as i16 };
-                        if let Some(cur) = st
-                            .monitors
-                            .iter()
-                            .find(|m| m.key == key)
-                            .and_then(|m| m.brightness)
-                        {
-                            let next = apply_delta(cur, steps * step);
-                            if st.config.linked {
-                                let d = next as i16 - cur as i16;
-                                let list: Vec<(String, u8)> = st
-                                    .monitors
-                                    .iter()
-                                    .filter(|m| m.ddc_ok)
-                                    .map(|m| {
-                                        let v = m
-                                            .brightness
-                                            .map_or(next, |b| apply_delta(b, d));
-                                        (m.key.clone(), v)
-                                    })
-                                    .collect();
-                                for (k, v) in list {
-                                    if let Some(m) = st.monitors.iter_mut().find(|x| x.key == k) {
-                                        m.brightness = Some(v);
+                        .map(|z| z.target.clone());
+                    match hovered_target {
+                        Some(HitTarget::Slider { key, .. }) => {
+                            let fine = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                            let step = if fine { 1 } else { st.config.wheel_step as i16 };
+                            if let Some(cur) = st
+                                .monitors
+                                .iter()
+                                .find(|m| m.key == key)
+                                .and_then(|m| m.brightness)
+                            {
+                                let next = apply_delta(cur, steps * step);
+                                if st.config.linked {
+                                    let d = next as i16 - cur as i16;
+                                    let list: Vec<(String, u8)> = st
+                                        .monitors
+                                        .iter()
+                                        .filter(|m| m.ddc_ok)
+                                        .map(|m| {
+                                            let v = m
+                                                .brightness
+                                                .map_or(next, |b| apply_delta(b, d));
+                                            (m.key.clone(), v)
+                                        })
+                                        .collect();
+                                    for (k, v) in list {
+                                        if let Some(m) =
+                                            st.monitors.iter_mut().find(|x| x.key == k)
+                                        {
+                                            m.brightness = Some(v);
+                                        }
+                                        push_action(
+                                            &mut st,
+                                            FlyoutAction::SetBrightness { key: k, percent: v },
+                                        );
+                                    }
+                                } else {
+                                    if let Some(m) = st.monitors.iter_mut().find(|x| x.key == key)
+                                    {
+                                        m.brightness = Some(next);
                                     }
                                     push_action(
                                         &mut st,
-                                        FlyoutAction::SetBrightness { key: k, percent: v },
+                                        FlyoutAction::SetBrightness { key, percent: next },
                                     );
                                 }
-                            } else {
-                                if let Some(m) = st.monitors.iter_mut().find(|x| x.key == key) {
-                                    m.brightness = Some(next);
-                                }
-                                push_action(
-                                    &mut st,
-                                    FlyoutAction::SetBrightness { key, percent: next },
-                                );
+                                let _ = InvalidateRect(Some(hwnd), None, false);
                             }
+                        }
+                        Some(HitTarget::ToggleEyeCare) => {
+                            let delta_pct = (steps * 5).clamp(-35, 35) as i8;
+                            push_action(&mut st, FlyoutAction::AdjustEyeCareStrength(delta_pct));
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
-                    } else if st.max_scroll_y > 0.5 {
-                        let step = px(36.0, st.dpi);
-                        let delta_f = (delta as f32 / 120.0) * step;
-                        st.scroll_y = (st.scroll_y - delta_f).clamp(0.0, st.max_scroll_y);
-                        st.hover_idx = None;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        _ if st.max_scroll_y > 0.5 => {
+                            let step = px(36.0, st.dpi);
+                            let delta_f = (delta as f32 / 120.0) * step;
+                            st.scroll_y = (st.scroll_y - delta_f).clamp(0.0, st.max_scroll_y);
+                            st.hover_idx = None;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1183,6 +1311,8 @@ unsafe extern "system" fn wnd_proc(
                             }
                             FlyoutAction::SetAllBrightness(val)
                         }
+                        HitTarget::ToggleSchedule => FlyoutAction::ToggleSchedule,
+                        HitTarget::ToggleEyeCare => FlyoutAction::ToggleEyeCare,
                         HitTarget::DisplayMode => FlyoutAction::ToggleDisplayMode,
                         HitTarget::Autostart => FlyoutAction::ToggleAutostart,
                         HitTarget::Quit => FlyoutAction::Quit,
@@ -1215,6 +1345,7 @@ unsafe extern "system" fn wnd_proc(
                     cell.borrow_mut().last_closed_at = Some(Instant::now());
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                trim_working_set();
             } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
                 if let Some(cell) = ptr.as_ref() {
                     let mut st = cell.borrow_mut();
@@ -1227,14 +1358,17 @@ unsafe extern "system" fn wnd_proc(
                             HitTarget::Slider { index, .. } => Some(index),
                             _ => None,
                         });
-                    if let Some(idx) = target_idx {
+                    if let Some(idx) = target_idx.filter(|_| !st.config.linked) {
                         if let Some(m) = st.monitors.get_mut(idx) {
                             if m.ddc_ok {
                                 if let Some(b) = m.brightness {
                                     let next = apply_delta(b, step);
                                     m.brightness = Some(next);
                                     let key = m.key.clone();
-                                    push_action(&mut st, FlyoutAction::SetBrightness { key, percent: next });
+                                    push_action(
+                                        &mut st,
+                                        FlyoutAction::SetBrightness { key, percent: next },
+                                    );
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                 }
                             }
@@ -1244,13 +1378,18 @@ unsafe extern "system" fn wnd_proc(
                             .monitors
                             .iter()
                             .filter(|m| m.ddc_ok)
-                            .filter_map(|m| m.brightness.map(|b| (m.key.clone(), apply_delta(b, step))))
+                            .filter_map(|m| {
+                                m.brightness.map(|b| (m.key.clone(), apply_delta(b, step)))
+                            })
                             .collect();
                         for (k, v) in updates {
                             if let Some(m) = st.monitors.iter_mut().find(|x| x.key == k) {
                                 m.brightness = Some(v);
                             }
-                            push_action(&mut st, FlyoutAction::SetBrightness { key: k, percent: v });
+                            push_action(
+                                &mut st,
+                                FlyoutAction::SetBrightness { key: k, percent: v },
+                            );
                         }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -1270,6 +1409,7 @@ unsafe extern "system" fn wnd_proc(
                     cell.borrow_mut().last_closed_at = Some(Instant::now());
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                trim_working_set();
             }
             LRESULT(0)
         }
