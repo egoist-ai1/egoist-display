@@ -3,7 +3,7 @@
 use crate::logging::{gamma_backup_path, log_line};
 use display_core::{build_eye_care_ramp, compose_eye_care_ramp};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use windows::core::PCWSTR;
@@ -71,11 +71,15 @@ fn load_backup_map() -> HashMap<String, GammaRamp> {
 
 fn save_backup_map(originals: &HashMap<String, GammaRamp>) {
     let path = gamma_backup_path();
-    if originals.is_empty() {
+    let mut merged = load_backup_map();
+    for (k, v) in originals {
+        merged.insert(k.clone(), *v);
+    }
+    if merged.is_empty() {
         let _ = fs::remove_file(path);
         return;
     }
-    let map: BTreeMap<String, GammaRampBackup> = originals
+    let map: BTreeMap<String, GammaRampBackup> = merged
         .iter()
         .map(|(k, v)| (k.clone(), v.to_backup()))
         .collect();
@@ -118,11 +122,18 @@ fn open_monitor_dc(device_name: &str) -> Option<DcGuard> {
 pub struct GammaController {
     originals: HashMap<String, GammaRamp>,
     last_applied: HashMap<String, (u8, u16)>,
+    failed_logged: HashSet<String>,
 }
 
 impl GammaController {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Сбрасывает кэш применённой гаммы (после сна или смены конфигурации экранов).
+    pub fn invalidate_cache(&mut self) {
+        self.last_applied.clear();
+        self.failed_logged.clear();
     }
 
     /// Применяет защиту глаз ко всем переданным мониторам поверх исходных калибровочных кривых;
@@ -183,12 +194,17 @@ impl GammaController {
                 SetDeviceGammaRamp(dc.0, (&target as *const GammaRamp).cast::<c_void>())
             }
             .as_bool();
-            self.last_applied
-                .insert(dev.clone(), (strength_pct, factor_quant));
-            if !ok {
-                log_line(&format!(
-                    "SetDeviceGammaRamp отклонён системой для {dev} (возможно, включён HDR или другой эксклюзивный режим)"
-                ));
+            if ok {
+                self.last_applied
+                    .insert(dev.clone(), (strength_pct, factor_quant));
+                self.failed_logged.remove(dev);
+            } else {
+                self.last_applied.remove(dev);
+                if self.failed_logged.insert(dev.clone()) {
+                    log_line(&format!(
+                        "SetDeviceGammaRamp отклонён системой для {dev} (возможно, включён HDR или эксклюзивный полноэкранный режим)"
+                    ));
+                }
             }
         }
 
@@ -213,6 +229,7 @@ impl GammaController {
             }
         }
         self.last_applied.clear();
+        self.failed_logged.clear();
         let _ = fs::remove_file(gamma_backup_path());
     }
 }

@@ -8,6 +8,7 @@ use display_core::{
     parse_hardware_key_from_device_path, ConnectionKind, MonitorSnapshot,
 };
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
@@ -15,8 +16,9 @@ use windows::Win32::Devices::Display::{
     GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, QueryDisplayConfig,
     SetMonitorBrightness, SetVCPFeature, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
@@ -31,6 +33,27 @@ use windows::Win32::Graphics::Gdi::{
 
 const VCP_BRIGHTNESS: u8 = 0x10;
 const VCP_CONTRAST: u8 = 0x12;
+
+/// Win11 24H2+ `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (`type = 15`),
+/// позволяющий отличить SDR (`0`) и 10-bit WCG/ACM (`1`) от реального HDR (`2`).
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+
+#[repr(C)]
+#[derive(Default)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: i32,
+    bits_per_color_channel: u32,
+    active_color_mode: i32,
+}
+
+static BRIGHTNESS_BOUNDS: OnceLock<Mutex<HashMap<String, (u32, u32)>>> = OnceLock::new();
+
+fn bounds_cache() -> &'static Mutex<HashMap<String, (u32, u32)>> {
+    BRIGHTNESS_BOUNDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 struct PhysicalMonitorsGuard(Vec<PHYSICAL_MONITOR>);
 
@@ -147,6 +170,28 @@ fn query_active_display_paths() -> HashMap<String, DisplayPathMeta> {
             0
         };
 
+        let mut ac2 = DisplayConfigGetAdvancedColorInfo2 {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
+                size: std::mem::size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        let ac2_ok = unsafe { DisplayConfigGetDeviceInfo(&mut ac2.header) } == 0;
+
+        let hdr_supported = if ac2_ok {
+            (ac2.value & 0x40) != 0 || (hdr_bits & 1) != 0
+        } else {
+            (hdr_bits & 1) != 0
+        };
+        let hdr_enabled = if ac2_ok {
+            ac2.active_color_mode == 2
+        } else {
+            (hdr_bits & 2) != 0
+        };
+
         let meta = DisplayPathMeta {
             friendly_name: if tgt_ok {
                 utf16_z_to_string(&tgt.monitorFriendlyDeviceName)
@@ -163,8 +208,8 @@ fn query_active_display_paths() -> HashMap<String, DisplayPathMeta> {
             } else {
                 map_connection(path.targetInfo.outputTechnology)
             },
-            hdr_supported: (hdr_bits & 1) != 0,
-            hdr_enabled: (hdr_bits & 2) != 0,
+            hdr_supported,
+            hdr_enabled,
         };
         map.entry(gdi_name).or_insert(meta);
     }
@@ -247,17 +292,18 @@ fn open_physical_monitors(hmon: HMONITOR) -> Option<PhysicalMonitorsGuard> {
     Some(PhysicalMonitorsGuard(pms))
 }
 
-fn read_brightness_percent(handle: HANDLE) -> Option<u8> {
+fn read_brightness_with_bounds(handle: HANDLE) -> Option<(u8, u32, u32)> {
     let (mut min_v, mut cur_v, mut max_v) = (0u32, 0u32, 0u32);
     if unsafe { GetMonitorBrightness(handle, &mut min_v, &mut cur_v, &mut max_v) } != 0 {
-        return Some(normalize_level(cur_v, min_v, max_v));
+        return Some((normalize_level(cur_v, min_v, max_v), min_v, max_v));
     }
     let (mut cur, mut max) = (0u32, 0u32);
     if unsafe {
         GetVCPFeatureAndVCPFeatureReply(handle, VCP_BRIGHTNESS, None, &mut cur, Some(&mut max))
     } != 0
     {
-        return Some(normalize_level(cur, 0, max.max(100)));
+        let top = max.max(100);
+        return Some((normalize_level(cur, 0, top), 0, top));
     }
     None
 }
@@ -277,10 +323,24 @@ fn read_contrast_percent(handle: HANDLE) -> Option<u8> {
     None
 }
 
-fn write_brightness_percent(handle: HANDLE, percent: u8) -> bool {
+fn write_brightness_percent(device_name: &str, handle: HANDLE, percent: u8) -> bool {
     let target = percent.min(100);
+    let cached = bounds_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(device_name).copied());
+    if let Some((min_v, max_v)) = cached {
+        let raw = denormalize_level(target, min_v, max_v);
+        if unsafe { SetMonitorBrightness(handle, raw) } != 0 {
+            return true;
+        }
+    }
+
     let (mut min_v, mut cur_v, mut max_v) = (0u32, 0u32, 0u32);
     if unsafe { GetMonitorBrightness(handle, &mut min_v, &mut cur_v, &mut max_v) } != 0 {
+        if let Ok(mut g) = bounds_cache().lock() {
+            g.insert(device_name.to_string(), (min_v, max_v));
+        }
         let raw = denormalize_level(target, min_v, max_v);
         if unsafe { SetMonitorBrightness(handle, raw) } != 0 {
             return true;
@@ -291,7 +351,11 @@ fn write_brightness_percent(handle: HANDLE, percent: u8) -> bool {
     let _ = unsafe {
         GetVCPFeatureAndVCPFeatureReply(handle, VCP_BRIGHTNESS, None, &mut cur, Some(&mut max))
     };
-    let raw = denormalize_level(target, 0, max.max(100));
+    let top = max.max(100);
+    if let Ok(mut g) = bounds_cache().lock() {
+        g.insert(device_name.to_string(), (0, top));
+    }
+    let raw = denormalize_level(target, 0, top);
     unsafe { SetVCPFeature(handle, VCP_BRIGHTNESS, raw) != 0 }
 }
 
@@ -319,8 +383,11 @@ pub fn enumerate_monitors() -> Vec<MonitorSnapshot> {
         let mut contrast = None;
         if let Some(guard) = open_physical_monitors(entry.hmon) {
             for pm in &guard.0 {
-                if let Some(b) = read_brightness_percent(pm.hPhysicalMonitor) {
+                if let Some((b, min_v, max_v)) = read_brightness_with_bounds(pm.hPhysicalMonitor) {
                     brightness = Some(b);
+                    if let Ok(mut g) = bounds_cache().lock() {
+                        g.insert(entry.device_name.clone(), (min_v, max_v));
+                    }
                     contrast = read_contrast_percent(pm.hPhysicalMonitor);
                     break;
                 }
@@ -377,7 +444,7 @@ pub fn set_brightness_for_key(target_key: &str, percent: u8) -> Result<(), Strin
             return Err(format!("Не удалось открыть физический монитор для {key}"));
         };
         for pm in &guard.0 {
-            if write_brightness_percent(pm.hPhysicalMonitor, percent) {
+            if write_brightness_percent(&entry.device_name, pm.hPhysicalMonitor, percent) {
                 return Ok(());
             }
         }

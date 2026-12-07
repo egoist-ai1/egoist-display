@@ -1,4 +1,8 @@
 /target
 artifacts/
+reports/
+.env*
+auth.json
 *.log
 *.tmp
+*.pdb

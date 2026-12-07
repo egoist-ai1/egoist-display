@@ -22,13 +22,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW,
-    MoveWindow, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, GW_HWNDPREV, HWND_TOP, IDC_ARROW,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_SIZE,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClassNameW,
+    GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
+    LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, GW_HWNDPREV, HWND_TOP,
+    IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP,
+    WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
 };
 
 struct TaskbarState {
@@ -506,9 +506,22 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         }
     }
 
-    let covered = unsafe { GetWindow(hwnd, GW_HWNDPREV) }
-        .map(|h| !h.0.is_null())
-        .unwrap_or(false);
+    let mut covered = false;
+    let mut cur = hwnd;
+    while let Ok(prev) = unsafe { GetWindow(cur, GW_HWNDPREV) } {
+        if prev.0.is_null() {
+            break;
+        }
+        let mut cls = [0u16; 64];
+        let len = unsafe { GetClassNameW(prev, &mut cls) } as usize;
+        let name = String::from_utf16_lossy(&cls[..len]);
+        if name == "EgoistDisplay_TaskbarWidget" || name == "EgoistBattery_TaskbarWidget" {
+            cur = prev;
+            continue;
+        }
+        covered = true;
+        break;
+    }
 
     if !covered
         && tr == st.last_tray_rect

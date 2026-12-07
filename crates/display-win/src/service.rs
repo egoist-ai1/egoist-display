@@ -86,8 +86,15 @@ impl DisplayService {
                                 thread::sleep(MIN_WRITE_INTERVAL - elapsed);
                             }
                         }
-                        if let Err(err) = set_brightness_for_key(&key, pct) {
-                            log_line(&format!("Ошибка записи яркости {key}={pct}%: {err}"));
+                        let latest_pct = {
+                            let (lock, _) = &*worker_shared;
+                            lock.lock()
+                                .ok()
+                                .and_then(|mut st| st.pending_writes.remove(&key))
+                                .unwrap_or(pct)
+                        };
+                        if let Err(err) = set_brightness_for_key(&key, latest_pct) {
+                            log_line(&format!("Ошибка записи яркости {key}={latest_pct}%: {err}"));
                         }
                         last_write_at.insert(key, Instant::now());
                     }

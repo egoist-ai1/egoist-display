@@ -102,6 +102,8 @@ struct FlyoutState {
     scroll_y: f32,
     max_scroll_y: f32,
     zones: Vec<HitZone>,
+    last_anchor: Option<RectI>,
+    surface: Option<Surface>,
     last_closed_at: Option<Instant>,
     pending_actions: Vec<FlyoutAction>,
 }
@@ -148,6 +150,8 @@ impl FlyoutWindow {
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             zones: Vec::new(),
+            last_anchor: None,
+            surface: None,
             last_closed_at: None,
             pending_actions: Vec::new(),
         }));
@@ -203,6 +207,7 @@ impl FlyoutWindow {
             st.hover_idx = None;
             st.drag = None;
             st.scroll_y = 0.0;
+            st.last_anchor = Some(anchor);
             let (w, h, content_h, body_h) = calc_flyout_layout(&st.monitors, st.dpi);
             st.max_scroll_y = (content_h - body_h).max(0.0);
             (w, h)
@@ -245,15 +250,48 @@ impl FlyoutWindow {
         if !self.is_visible() {
             return;
         }
-        {
+        let resize_rect = {
             let mut st = self.state.borrow_mut();
             st.monitors = monitors.to_vec();
             st.config = config.clone();
             st.minute_of_day = minute_of_day;
             st.autostart_on = autostart_on;
-            let (_, _, content_h, body_h) = calc_flyout_layout(&st.monitors, st.dpi);
+            let (w_px, h_px, content_h, body_h) = calc_flyout_layout(&st.monitors, st.dpi);
             st.max_scroll_y = (content_h - body_h).max(0.0);
             st.scroll_y = st.scroll_y.clamp(0.0, st.max_scroll_y);
+
+            let mut cr = RECT::default();
+            let _ = unsafe { GetClientRect(self.hwnd, &mut cr) };
+            let cur_w = cr.right - cr.left;
+            let cur_h = cr.bottom - cr.top;
+            if let Some(anchor) = st.last_anchor.filter(|_| cur_w != w_px || cur_h != h_px) {
+                let work = monitor_work_area(anchor);
+                let margin = (12 * st.dpi as i32) / 96;
+                Some(clamp_popup_rect(
+                    anchor,
+                    SizeI {
+                        width: w_px,
+                        height: h_px,
+                    },
+                    work,
+                    margin,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(rect) = resize_rect {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
+            }
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -264,6 +302,7 @@ impl FlyoutWindow {
         let had_drag = {
             let mut st = self.state.borrow_mut();
             st.last_closed_at = Some(Instant::now());
+            st.surface = None;
             st.drag.take().is_some()
         };
         if had_drag {
@@ -381,13 +420,19 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
 
     st.zones.clear();
 
-    let surf_res = if st.acrylic {
-        Surface::new_transparent(&st.d2d, w, h)
-    } else {
-        Surface::new_opaque(&st.d2d, w, h)
-    };
+    let need_new = st
+        .surface
+        .as_ref()
+        .is_none_or(|s| s.width != w || s.height != h);
+    if need_new {
+        st.surface = if st.acrylic {
+            Surface::new_transparent(&st.d2d, w, h).ok()
+        } else {
+            Surface::new_opaque(&st.d2d, w, h).ok()
+        };
+    }
 
-    if let Ok(surf) = surf_res {
+    if let Some(surf) = st.surface.take() {
         surf.begin(if st.acrylic { BG_GLASS_TINT } else { BG_SURFACE });
 
         let pad_x = px(16.0, dpi);
@@ -1260,6 +1305,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         unsafe {
             let _ = BitBlt(hdc, 0, 0, w, h, Some(surf.hdc), 0, 0, SRCCOPY);
         }
+        st.surface = Some(surf);
     }
 
     unsafe {
@@ -1267,7 +1313,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
     }
 }
 
-fn apply_slider_drag(st: &mut FlyoutState, key: &str, x: f32, left: f32, right: f32) {
+fn apply_slider_drag(st: &mut FlyoutState, key: &str, x: f32, left: f32, right: f32) -> bool {
     let target_pct = slider_x_to_percent(x, left, right);
     let current = st
         .monitors
@@ -1275,7 +1321,7 @@ fn apply_slider_drag(st: &mut FlyoutState, key: &str, x: f32, left: f32, right: 
         .find(|m| m.key == key)
         .and_then(|m| m.brightness);
     if current == Some(target_pct) {
-        return;
+        return false;
     }
 
     if st.config.linked {
@@ -1313,6 +1359,7 @@ fn apply_slider_drag(st: &mut FlyoutState, key: &str, x: f32, left: f32, right: 
             },
         );
     }
+    true
 }
 
 fn apply_eye_care_pct(st: &mut FlyoutState, pct: u8) {
@@ -1331,13 +1378,17 @@ fn apply_eye_care_pct(st: &mut FlyoutState, pct: u8) {
     push_action(st, FlyoutAction::SetEyeCareStrength(clamped));
 }
 
-fn apply_eye_care_drag(st: &mut FlyoutState, x: f32, left: f32, right: f32) {
+fn apply_eye_care_drag(st: &mut FlyoutState, x: f32, left: f32, right: f32) -> bool {
     let pct = slider_x_to_range(x, left, right, EYE_CARE_MAX_PCT);
     let current = effective_eye_care_pct(&st.config.eye_care, &st.config.schedule, st.minute_of_day);
+    if current == 0 && pct == 0 && st.config.eye_care.enabled && st.config.eye_care.only_at_night {
+        return false;
+    }
     if current == pct && (pct == 0) == !st.config.eye_care.enabled {
-        return;
+        return false;
     }
     apply_eye_care_pct(st, pct);
+    true
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1394,20 +1445,21 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if let Some(drag) = hit_drag {
                         st.drag = Some(drag.clone());
-                        match drag {
+                        started = match drag {
                             DragTarget::Brightness { key, left, right } => {
-                                apply_slider_drag(&mut st, &key, x, left, right);
+                                apply_slider_drag(&mut st, &key, x, left, right)
                             }
                             DragTarget::EyeCare { left, right } => {
-                                apply_eye_care_drag(&mut st, x, left, right);
+                                apply_eye_care_drag(&mut st, x, left, right)
                             }
-                        }
-                        started = true;
+                        };
                     }
                 }
-                if started {
+                if cell.borrow().drag.is_some() {
                     let _ = SetCapture(hwnd);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    if started {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -1419,15 +1471,17 @@ unsafe extern "system" fn wnd_proc(
                 let mut st = cell.borrow_mut();
 
                 if let Some(drag) = st.drag.clone() {
-                    match drag {
+                    let changed = match drag {
                         DragTarget::Brightness { key, left, right } => {
-                            apply_slider_drag(&mut st, &key, x, left, right);
+                            apply_slider_drag(&mut st, &key, x, left, right)
                         }
                         DragTarget::EyeCare { left, right } => {
-                            apply_eye_care_drag(&mut st, x, left, right);
+                            apply_eye_care_drag(&mut st, x, left, right)
                         }
+                    };
+                    if changed {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
-                    let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
 
@@ -1611,7 +1665,9 @@ unsafe extern "system" fn wnd_proc(
                     let _ = ReleaseCapture();
                 }
                 if let Some(cell) = ptr.as_ref() {
-                    cell.borrow_mut().last_closed_at = Some(Instant::now());
+                    let mut st = cell.borrow_mut();
+                    st.last_closed_at = Some(Instant::now());
+                    st.surface = None;
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 trim_working_set();
@@ -1687,7 +1743,9 @@ unsafe extern "system" fn wnd_proc(
                     let _ = ReleaseCapture();
                 }
                 if let Some(cell) = ptr.as_ref() {
-                    cell.borrow_mut().last_closed_at = Some(Instant::now());
+                    let mut st = cell.borrow_mut();
+                    st.last_closed_at = Some(Instant::now());
+                    st.surface = None;
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 trim_working_set();

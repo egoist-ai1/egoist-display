@@ -61,8 +61,8 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 7;
 
 const TIMER_REPOSITION_ID: usize = 1;
 const TIMER_DEBOUNCE_REFRESH_ID: usize = 2;
-const TIMER_TRIM_RAM_ID: usize = 3;
 const TIMER_SCHEDULE_ID: usize = 4;
+const TIMER_DEBOUNCE_SAVE_ID: usize = 5;
 
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -266,9 +266,43 @@ struct AppState {
     light_theme: bool,
     last_log_sig: String,
     last_tray_toggle: Option<Instant>,
+    dirty_config: bool,
+    reposition_timer_on: bool,
 }
 
 impl AppState {
+    fn schedule_config_save(&mut self) {
+        self.dirty_config = true;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_DEBOUNCE_SAVE_ID, 350, None);
+        }
+    }
+
+    fn flush_config_save(&mut self) {
+        if self.dirty_config {
+            self.dirty_config = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_DEBOUNCE_SAVE_ID);
+            }
+            let _ = self.config.save(&config_path());
+        }
+    }
+
+    fn update_reposition_timer(&mut self) {
+        let want = self.config.display_mode == DisplayMode::TaskbarWidget;
+        if want == self.reposition_timer_on {
+            return;
+        }
+        self.reposition_timer_on = want;
+        unsafe {
+            if want {
+                SetTimer(Some(self.hwnd), TIMER_REPOSITION_ID, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_REPOSITION_ID);
+            }
+        }
+    }
+
     fn current_offset(&self) -> i8 {
         compute_schedule_offset(&self.config.schedule, local_minute_of_day())
     }
@@ -356,15 +390,29 @@ impl AppState {
 
         let show_tray = self.widget.is_none() || self.config.display_mode == DisplayMode::TrayOnly;
         self.tray.set_visible(show_tray, &self.d2d, &self.monitors);
+        self.update_reposition_timer();
 
         if let Some(ref flyout) = self.flyout {
-            flyout.update_data(
-                &self.monitors,
-                &self.config,
-                local_minute_of_day(),
-                autostart::is_enabled(),
-            );
+            if flyout.is_visible() {
+                flyout.update_data(
+                    &self.monitors,
+                    &self.config,
+                    local_minute_of_day(),
+                    autostart::is_enabled(),
+                );
+            }
         }
+    }
+
+    fn sync_widget_and_tray_only(&mut self) {
+        for m in &mut self.monitors {
+            m.hidden = self.config.hidden_keys.contains(&m.key);
+        }
+        if let Some(ref w) = self.widget {
+            w.set_items(&self.monitors);
+        }
+        let show_tray = self.widget.is_none() || self.config.display_mode == DisplayMode::TrayOnly;
+        self.tray.set_visible(show_tray, &self.d2d, &self.monitors);
     }
 
     fn current_dpi(&self) -> u32 {
@@ -512,7 +560,9 @@ impl AppState {
         if actions.is_empty() {
             return;
         }
-        let mut save_needed = false;
+        let mut immediate_save = false;
+        let mut debounced_save = false;
+        let mut only_light_sync = true;
         let offset = self.current_offset();
         for act in actions {
             match act {
@@ -524,7 +574,7 @@ impl AppState {
                         self.config
                             .base_brightness
                             .insert(key.clone(), derive_base_brightness(percent, offset));
-                        save_needed = true;
+                        debounced_save = true;
                     }
                     if let Some(ref svc) = self.service {
                         svc.set_brightness(key, percent);
@@ -545,17 +595,19 @@ impl AppState {
                         for key in &targets {
                             self.config.base_brightness.insert(key.clone(), base);
                         }
-                        save_needed = true;
+                        immediate_save = true;
                     }
                     if let Some(ref svc) = self.service {
                         for key in targets {
                             svc.set_brightness(key, percent);
                         }
                     }
+                    only_light_sync = false;
                 }
                 FlyoutAction::ToggleLinked => {
                     self.config.linked = !self.config.linked;
-                    save_needed = true;
+                    immediate_save = true;
+                    only_light_sync = false;
                 }
                 FlyoutAction::ToggleSchedule => {
                     self.config.schedule.enabled = !self.config.schedule.enabled;
@@ -577,7 +629,8 @@ impl AppState {
                         self.config.eye_care.only_at_night = false;
                     }
                     self.apply_eye_care_now();
-                    save_needed = true;
+                    immediate_save = true;
+                    only_light_sync = false;
                 }
                 FlyoutAction::ToggleEyeCare => {
                     if !self.config.eye_care.enabled {
@@ -590,7 +643,8 @@ impl AppState {
                         self.config.eye_care.only_at_night = false;
                     }
                     self.apply_eye_care_now();
-                    save_needed = true;
+                    immediate_save = true;
+                    only_light_sync = false;
                 }
                 FlyoutAction::SetEyeCareStrength(pct) => {
                     let clamped = pct.min(EYE_CARE_MAX_PCT);
@@ -608,7 +662,7 @@ impl AppState {
                     }
                     if self.config.eye_care != prev {
                         self.apply_eye_care_now();
-                        save_needed = true;
+                        debounced_save = true;
                     }
                 }
                 FlyoutAction::AdjustEyeCareStrength(delta) => {
@@ -619,45 +673,62 @@ impl AppState {
                         if self.config.eye_care.enabled {
                             self.apply_eye_care_now();
                         }
-                        save_needed = true;
+                        debounced_save = true;
                     }
+                    only_light_sync = false;
                 }
                 FlyoutAction::Refresh => {
                     if let Some(ref svc) = self.service {
                         svc.request_refresh();
                     }
+                    only_light_sync = false;
                 }
                 FlyoutAction::ToggleHidden(key) => {
                     self.config.toggle_hidden(&key);
-                    save_needed = true;
+                    immediate_save = true;
+                    only_light_sync = false;
                 }
                 FlyoutAction::ToggleDisplayMode => {
                     self.config.display_mode = match self.config.display_mode {
                         DisplayMode::TaskbarWidget => DisplayMode::TrayOnly,
                         DisplayMode::TrayOnly => DisplayMode::TaskbarWidget,
                     };
-                    save_needed = true;
+                    immediate_save = true;
+                    only_light_sync = false;
                 }
                 FlyoutAction::ToggleAutostart => {
                     let target = !autostart::is_enabled();
                     autostart::set_enabled(target);
+                    only_light_sync = false;
                 }
                 FlyoutAction::Quit => {
+                    self.flush_config_save();
                     self.gamma.restore_all();
                     let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                     return;
                 }
             }
         }
-        if save_needed {
+        if immediate_save {
+            self.dirty_config = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_DEBOUNCE_SAVE_ID);
+            }
             let _ = self.config.save(&config_path());
+        } else if debounced_save {
+            self.schedule_config_save();
         }
-        self.sync_ui();
+        if only_light_sync {
+            self.sync_widget_and_tray_only();
+        } else {
+            self.sync_ui();
+        }
     }
 }
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        self.flush_config_save();
         self.gamma.restore_all();
         self.service = None;
         self.widget = None;
@@ -743,6 +814,8 @@ fn main() {
         light_theme,
         last_log_sig: String::new(),
         last_tray_toggle: None,
+        dirty_config: false,
+        reposition_timer_on: false,
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -812,8 +885,6 @@ fn main() {
     }
 
     unsafe {
-        SetTimer(Some(hwnd), TIMER_REPOSITION_ID, 1000, None);
-        SetTimer(Some(hwnd), TIMER_TRIM_RAM_ID, 60_000, None);
         SetTimer(Some(hwnd), TIMER_SCHEDULE_ID, 60_000, None);
     }
     trim_working_set();
@@ -832,8 +903,8 @@ fn main() {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_REPOSITION_ID);
         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
-        let _ = KillTimer(Some(hwnd), TIMER_TRIM_RAM_ID);
         let _ = KillTimer(Some(hwnd), TIMER_SCHEDULE_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_SAVE_ID);
         drop(Box::from_raw(state_ptr));
         CoUninitialize();
     }
@@ -939,10 +1010,6 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wp.0 == TIMER_TRIM_RAM_ID {
-                trim_working_set();
-                return LRESULT(0);
-            }
             let mut st = cell.borrow_mut();
             if wp.0 == TIMER_REPOSITION_ID {
                 let want_widget = st.config.display_mode == DisplayMode::TaskbarWidget;
@@ -957,10 +1024,12 @@ unsafe extern "system" fn host_wnd_proc(
             } else if wp.0 == TIMER_SCHEDULE_ID {
                 let save_b = st.apply_schedule_step();
                 if save_b {
-                    let _ = st.config.save(&config_path());
+                    st.schedule_config_save();
                 }
                 st.apply_eye_care_now();
                 st.sync_ui();
+            } else if wp.0 == TIMER_DEBOUNCE_SAVE_ID {
+                st.flush_config_save();
             } else if wp.0 == TIMER_DEBOUNCE_REFRESH_ID {
                 let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
                 if let Some(ref svc) = st.service {
@@ -970,6 +1039,9 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            let mut st = cell.borrow_mut();
+            st.gamma.invalidate_cache();
+            st.apply_eye_care_now();
             SetTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID, 450, None);
             LRESULT(0)
         }
@@ -986,6 +1058,9 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_POWERBROADCAST => {
             if wp.0 == PBT_APMRESUMEAUTOMATIC as usize || wp.0 == PBT_APMRESUMESUSPEND as usize {
+                let mut st = cell.borrow_mut();
+                st.gamma.invalidate_cache();
+                st.apply_eye_care_now();
                 SetTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID, 900, None);
             }
             LRESULT(1)

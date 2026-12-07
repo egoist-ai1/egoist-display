@@ -116,6 +116,7 @@ pub struct TrayController {
     callback_msg: u32,
     added: bool,
     current_icon: Option<HICON>,
+    last_sig: Option<(Option<u8>, String)>,
 }
 
 impl TrayController {
@@ -125,6 +126,7 @@ impl TrayController {
             callback_msg,
             added: false,
             current_icon: None,
+            last_sig: None,
         }
     }
 
@@ -151,6 +153,11 @@ impl TrayController {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+
+        let sig = (primary_b, tip.clone());
+        if self.added && self.last_sig.as_ref() == Some(&sig) {
+            return;
+        }
 
         let new_icon = build_tray_icon(d2d, primary_b);
         let mut nid = NOTIFYICONDATAW {
@@ -191,6 +198,7 @@ impl TrayController {
                 }
             }
             self.current_icon = new_icon;
+            self.last_sig = Some(sig);
         } else if let Some(ico) = new_icon {
             unsafe {
                 let _ = DestroyIcon(ico);
@@ -233,6 +241,7 @@ impl TrayController {
                 let _ = DestroyIcon(old);
             }
         }
+        self.last_sig = None;
     }
 }
 
