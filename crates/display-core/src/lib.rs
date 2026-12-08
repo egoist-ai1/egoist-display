@@ -4,7 +4,9 @@ pub mod model;
 pub mod schedule;
 
 pub use config::{AppConfig, DisplayMode};
-pub use layout::{calc_taskbar_left, clamp_popup_rect, PopupRect, RectI, SizeI};
+pub use layout::{
+    calc_taskbar_left, calc_taskbar_left_with_dock, clamp_popup_rect, PopupRect, RectI, SizeI,
+};
 pub use model::{
     apply_delta, denormalize_level, disambiguate_names, map_known_model_name, normalize_level,
     parse_hardware_key_from_device_path, slider_x_to_percent, ConnectionKind, MonitorSnapshot,

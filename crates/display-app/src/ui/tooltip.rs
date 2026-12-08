@@ -145,14 +145,14 @@ fn calc_size(st: &TooltipState) -> (i32, i32) {
     if st.monitors.is_empty() {
         return (px(236.0, dpi).round() as i32, px(46.0, dpi).round() as i32);
     }
-    let pad_y = px(11.0, dpi);
+    let pad_y = px(12.0, dpi);
     let row_h = px(38.0, dpi);
     let gap = px(10.0, dpi);
     let hint_h = px(18.0, dpi);
     let h = pad_y * 2.0
         + (st.monitors.len() as f32) * row_h
         + ((st.monitors.len() - 1) as f32) * gap
-        + px(7.0, dpi)
+        + px(11.0, dpi)
         + hint_h;
     (w.round() as i32, h.round() as i32)
 }
@@ -197,7 +197,7 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
         surf.begin(if st.acrylic { BG_GLASS_TINT } else { BG_SURFACE });
 
         let pad_x = px(14.0, dpi);
-        let pad_y = px(11.0, dpi);
+        let pad_y = px(12.0, dpi);
         let row_h = px(38.0, dpi);
         let gap = px(10.0, dpi);
         let ui_fam = st.d2d.ui_font_family();
@@ -286,7 +286,8 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                 }
 
                 if let Some(ref fsub) = fmt_sub {
-                    surf.draw_text(
+                    surf.draw_text_tabular(
+                        &st.d2d,
                         &format_tooltip_subtitle(m),
                         fsub,
                         D2D_RECT_F {
@@ -302,13 +303,23 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                 y += row_h + gap;
             }
 
+            let hint_div_y = (y - gap + px(5.0, dpi)).round();
+            surf.fill_rect(
+                D2D_RECT_F {
+                    left: pad_x,
+                    top: hint_div_y,
+                    right: w as f32 - pad_x,
+                    bottom: hint_div_y + 1.0,
+                },
+                DIVIDER,
+            );
             if let Some(ref fsub) = fmt_sub {
                 surf.draw_text(
                     "Колесо мыши — быстро менять яркость",
                     fsub,
                     D2D_RECT_F {
                         left: pad_x,
-                        top: y - gap + px(6.0, dpi),
+                        top: hint_div_y + px(5.0, dpi),
                         right: w as f32 - pad_x,
                         bottom: h as f32 - pad_y + px(2.0, dpi),
                     },

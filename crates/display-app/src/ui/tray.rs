@@ -2,7 +2,7 @@
 
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::icons::draw_sun;
-use crate::ui::theme::{rgb, rgba, ICON_BADGE_BG, LIME, TEXT_PRIMARY};
+use crate::ui::theme::{rgba, BG_SURFACE, ICON_BADGE_BG, LINE_STRONG, TEXT_PRIMARY};
 use display_core::{MonitorSnapshot, RectI};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -35,7 +35,7 @@ pub fn build_tray_icon(d2d: &D2DContext, brightness: Option<u8>) -> Option<HICON
         bottom: 30.0,
     };
     surf.fill_rounded_rect(outer, 8.0, ICON_BADGE_BG);
-    surf.stroke_rounded_rect(outer, 8.0, LIME, 2.0);
+    surf.stroke_rounded_rect(outer, 8.0, TEXT_PRIMARY, 1.8);
 
     if let Some(p) = brightness {
         let fill_w = (20.0 * (p as f32 / 100.0)).max(2.0);
@@ -47,15 +47,16 @@ pub fn build_tray_icon(d2d: &D2DContext, brightness: Option<u8>) -> Option<HICON
                 bottom: 26.0,
             },
             1.5,
-            LIME,
+            TEXT_PRIMARY,
         );
     }
 
     let label = brightness.map_or_else(|| "—".to_string(), |p| p.to_string());
-    let font_px = if label.len() >= 3 { 10.5 } else { 13.0 };
+    let font_px = if label.chars().count() >= 3 { 10.5 } else { 13.0 };
     if let Ok(fmt) = d2d.text_format(d2d.ui_font_family(), font_px, Weight::Bold, TextAlign::Center)
     {
-        surf.draw_text(
+        surf.draw_text_tabular(
+            d2d,
             &label,
             &fmt,
             D2D_RECT_F {
@@ -72,7 +73,7 @@ pub fn build_tray_icon(d2d: &D2DContext, brightness: Option<u8>) -> Option<HICON
     surf.to_icon()
 }
 
-/// Фирменная 64×64 иконка приложения Egoist Display (графитовый скруглённый квадрат + лаймовое солнце).
+/// Фирменная 64×64 иконка приложения Egoist Display (графит Lagom + тёплое солнце `#EDEBE6`).
 pub fn build_app_icon(d2d: &D2DContext) -> Option<HICON> {
     let surf = Surface::new_transparent(d2d, 64, 64).ok()?;
     surf.begin(rgba(0, 0, 0, 0.0));
@@ -84,7 +85,7 @@ pub fn build_app_icon(d2d: &D2DContext) -> Option<HICON> {
             bottom: 60.0,
         },
         16.0,
-        rgb(17, 19, 24),
+        BG_SURFACE,
     );
     surf.stroke_rounded_rect(
         D2D_RECT_F {
@@ -94,8 +95,8 @@ pub fn build_app_icon(d2d: &D2DContext) -> Option<HICON> {
             bottom: 60.0,
         },
         16.0,
-        rgba(184, 255, 44, 0.45),
-        2.5,
+        LINE_STRONG,
+        2.0,
     );
     draw_sun(
         &surf,
@@ -105,7 +106,7 @@ pub fn build_app_icon(d2d: &D2DContext) -> Option<HICON> {
             right: 49.0,
             bottom: 49.0,
         },
-        LIME,
+        TEXT_PRIMARY,
     );
     surf.end();
     surf.to_icon()

@@ -52,6 +52,31 @@ pub fn calc_taskbar_left(
     }
 }
 
+/// Вычисляет левую координату виджета в клиентских координатах `Shell_TrayWnd` с учётом
+/// необязательного якоря капсулы трея (`EgoistTrayDock_Anchor`) и соседа (`EgoistBattery_TaskbarWidget`).
+///
+/// Внутри капсулы (`dock_anchor_left_client = Some(anchor_x)`) опирается на ширину соседа (`neighbor_width_px`),
+/// а не на его старый `left`, поэтому при сдвиге системного трея оба виджета перемещаются синхронно за один кадр.
+pub fn calc_taskbar_left_with_dock(
+    tray_left_client: i32,
+    dock_anchor_left_client: Option<i32>,
+    neighbor_left_client: Option<i32>,
+    neighbor_width_px: Option<i32>,
+    widget_w: i32,
+    gap_px: i32,
+) -> i32 {
+    match dock_anchor_left_client {
+        Some(anchor_x) => match neighbor_width_px.filter(|&w| w > 0) {
+            Some(bat_w) => {
+                let bat_left = (anchor_x - bat_w).max(0);
+                (bat_left - widget_w - gap_px.max(1)).max(0)
+            }
+            None => (anchor_x - widget_w).max(0),
+        },
+        None => calc_taskbar_left(tray_left_client, neighbor_left_client, widget_w, gap_px),
+    }
+}
+
 /// Позиционирует всплывающее окно (`tooltip` или `flyout`) над или под якорем,
 /// зажимая внутри `work_area` с отступом `margin`.
 pub fn clamp_popup_rect(anchor: RectI, popup: SizeI, work_area: RectI, margin: i32) -> PopupRect {
@@ -98,6 +123,35 @@ mod tests {
         assert_eq!(calc_taskbar_left(2200, None, 80, 4), 2119);
         // С EgoistBattery на x=2120 — слева от него с зазором 4 px
         assert_eq!(calc_taskbar_left(2200, Some(2120), 80, 4), 2036);
+    }
+
+    #[test]
+    fn places_widget_inside_dock_capsule_with_or_without_battery() {
+        // Внутри капсулы: без EgoistBattery прижимается к якорю, с EgoistBattery (w=58) — с зазором 4 px слева от него
+        assert_eq!(
+            calc_taskbar_left_with_dock(2000, Some(2290), None, None, 86, 4),
+            2204
+        );
+        assert_eq!(
+            calc_taskbar_left_with_dock(2000, Some(2290), Some(2232), Some(58), 86, 4),
+            2142
+        );
+        // Когда системный трей сдвинулся влево (anchor=2258), а EgoistBattery ещё на старом left=2232 (w=58),
+        // EgoistDisplay сразу встаёт на финальную позицию 2258 - 58 - 4 - 86 = 2110 без рывка за 2 кадра.
+        assert_eq!(
+            calc_taskbar_left_with_dock(1968, Some(2258), Some(2232), Some(58), 86, 4),
+            2110
+        );
+        // Когда EgoistBattery расширился под 3 устройства (w=174), EgoistDisplay сдвигается левее
+        assert_eq!(
+            calc_taskbar_left_with_dock(1900, Some(2290), Some(2116), Some(174), 86, 4),
+            2026
+        );
+        // Без якоря — штатное поведение
+        assert_eq!(
+            calc_taskbar_left_with_dock(2200, None, Some(2120), Some(80), 80, 4),
+            2036
+        );
     }
 
     #[test]
